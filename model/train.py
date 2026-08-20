@@ -1,196 +1,121 @@
+"""Train U-Net for pneumothorax segmentation."""
+
+import argparse
 import os
 import time
+from pathlib import Path
+
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.amp import GradScaler, autocast
+from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from torch.cuda.amp import autocast, GradScaler
 from tqdm import tqdm
 
-from model.balanced_sampler import BalancedSampler
+from model.checkpoints import best_model_path, load_checkpoint, save_checkpoint
+from model.config import DEFAULT_TRAIN, PNEUMOTHORAX, TaskConfig, TrainConfig, ensure_dirs
+from model.create_splits import create_splits, save_splits
+from model.dataset import SegmentationDataset
+from model.losses import DiceBCELoss
+from model.metrics import dice_coeff
 from model.positive_sampler import PositiveOversampleSampler
-
-from .dataset import PneumoDataset
-from .unet_model import UNet
-
-from torch.utils.data import random_split
+from model.unet_model import UNet
 
 torch.backends.cudnn.benchmark = True
 
-# ==== Config ====
-EPOCHS = 20
-BATCH_SIZE = 16
-LEARNING_RATE = 1e-4
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-CHECKPOINT_DIR = "./checkpoints"
-os.makedirs(CHECKPOINT_DIR, exist_ok=True)
 
-print("Using device:", DEVICE)
+def _ensure_splits(task: TaskConfig, train_cfg: TrainConfig) -> None:
+    if not Path(task.splits_path).exists():
+        print(f"No splits file at {task.splits_path}; creating splits...")
+        splits = create_splits(task, train_cfg)
+        save_splits(splits, task.splits_path)
 
 
-# ==== Custom Dice + BCE Loss ====
-class DiceBCELoss(nn.Module):
-    def __init__(self, bce_weight=0.5, dice_weight=0.5):
-        super(DiceBCELoss, self).__init__()
-        self.bce = nn.BCEWithLogitsLoss()
-        self.bce_weight = bce_weight
-        self.dice_weight = dice_weight
+def train(
+    task: TaskConfig,
+    train_cfg: TrainConfig,
+    resume_checkpoint: str | None = None,
+) -> None:
+    ensure_dirs(task)
+    _ensure_splits(task, train_cfg)
 
-    def forward(self, inputs, targets):
-        smooth = 1.0
-        inputs_sig = torch.sigmoid(inputs)
-        inputs_flat = inputs_sig.view(-1)
-        targets_flat = targets.view(-1)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    if device.type == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(0)}")
 
-        intersection = (inputs_flat * targets_flat).sum()
-        dice = (2. * intersection + smooth) / \
-            (inputs_flat.sum() + targets_flat.sum() + smooth)
+    train_dataset = SegmentationDataset(task, split="train")
+    val_dataset = SegmentationDataset(task, split="val")
 
-        bce_loss = self.bce(inputs, targets)
-        dice_loss = 1 - dice
-        return self.bce_weight * bce_loss + self.dice_weight * dice_loss
-
-
-# ==== Checkpoint Functions ====
-def save_checkpoint(model, optimizer, epoch):
-    path = os.path.join(CHECKPOINT_DIR, f"unet_epoch_{epoch}.pth")
-    torch.save({
-        'epoch': epoch,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict()
-    }, path)
-    print(f"Checkpoint saved at epoch {epoch}")
-
-
-def load_checkpoint(model, optimizer, checkpoint_path):
-    checkpoint = torch.load(checkpoint_path, map_location=DEVICE)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    print(f"Checkpoint loaded: epoch {checkpoint['epoch']}")
-    return checkpoint['epoch']
-
-
-def dice_coeff(inputs, targets, smooth=1.0):
-    inputs = torch.sigmoid(inputs)
-    inputs = (inputs > 0.5).float()
-    inputs = inputs.view(-1)
-    targets = targets.view(-1)
-    intersection = (inputs * targets).sum()
-    return (2. * intersection + smooth) / (inputs.sum() + targets.sum() + smooth)
-
-
-def load_best_model(model):
-    best_model_path = os.path.join(CHECKPOINT_DIR, "best_model.pth")
-    if os.path.exists(best_model_path):
-        model.load_state_dict(torch.load(best_model_path, map_location=DEVICE))
-        print(f"Best model loaded from {best_model_path}")
-    else:
-        print("Best model not found. Ensure training with early stopping was completed.")
-
-
-# ==== Training Function ====
-def train(resume_checkpoint=None):
-    # Dataset & DataLoader
-    train_dataset = PneumoDataset(
-        processed_dir_img='data/processed/images',
-        processed_dir_mask='data/processed/masks'
+    labels = train_dataset.get_labels()
+    sampler = PositiveOversampleSampler(
+        labels, num_samples=len(train_dataset), positive_ratio=train_cfg.positive_sample_ratio
     )
 
-    # Split: 90% train, 10% val
-    val_size = int(0.1 * len(train_dataset))
-    train_size = len(train_dataset) - val_size
-    train_dataset, val_dataset = random_split(
-        train_dataset, [train_size, val_size])
-
-    # Calculate weights for balanced sampling
-    # labels = []
-    # for _, mask in train_dataset:
-    #     label = 1 if mask.sum() > 0 else 0  # 1 = positive case, 0 = empty mask
-    #     labels.append(label)
-
-    # class_counts = [labels.count(0), labels.count(1)]
-    # class_weights = [1.0 / c for c in class_counts]
-    # sample_weights = [class_weights[label] for label in labels]
-    # sampler = WeightedRandomSampler(
-    #     sample_weights, num_samples=len(sample_weights), replacement=True)
-
-    labels = [train_dataset[i][1].sum().item(
-    ) > 0 for i in train_dataset.indices]
-    sampler = PositiveOversampleSampler(labels, num_samples=len(train_dataset))
-
-    print(f"Found {len(train_dataset)} samples")
+    loader_kwargs = {"pin_memory": device.type == "cuda"}
+    if train_cfg.num_workers > 0:
+        loader_kwargs["num_workers"] = train_cfg.num_workers
+        loader_kwargs["persistent_workers"] = True
 
     train_loader = DataLoader(
         train_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=train_cfg.batch_size,
         sampler=sampler,
-        num_workers=12,
-        pin_memory=True,
-        persistent_workers=True
+        **loader_kwargs,
     )
-
     val_loader = DataLoader(
         val_dataset,
-        batch_size=BATCH_SIZE,
+        batch_size=train_cfg.batch_size,
         shuffle=False,
-        num_workers=4,   # Fewer workers are fine here
-        pin_memory=True
+        **loader_kwargs,
     )
 
-    # Quick check: what % of masks in training set are completely empty?
-    empty_masks = 0
-    for _, mask in train_dataset:
-        if mask.sum() == 0:
-            empty_masks += 1
-    print(f"{empty_masks}/{len(train_dataset)} masks are completely empty ({(empty_masks / len(train_dataset)) * 100:.2f}%)")
+    empty_masks = sum(1 for label in labels if label == 0)
+    print(f"Train samples: {len(train_dataset)} ({empty_masks} without pneumothorax)")
+    print(f"Val samples: {len(val_dataset)}")
 
-    # Model, loss, optimizer, scaler
-    model = UNet(n_channels=3, n_classes=1).to(DEVICE)
+    model = UNet(n_channels=task.n_channels, n_classes=task.n_classes).to(device)
     criterion = DiceBCELoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    scaler = GradScaler(enabled=torch.cuda.is_available())
+    optimizer = torch.optim.Adam(model.parameters(), lr=train_cfg.learning_rate)
+    scaler = GradScaler(device.type, enabled=device.type == "cuda")
 
-    # Resume if needed
     start_epoch = 1
     best_val_dice = 0.0
-    patience = 5
     epochs_without_improvement = 0
 
     if resume_checkpoint == "best":
-        load_best_model(model)
+        best_path = best_model_path(task.checkpoint_dir)
+        if best_path.exists():
+            model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
+            print(f"Loaded best model from {best_path}")
     elif resume_checkpoint:
-        start_epoch = load_checkpoint(model, optimizer, resume_checkpoint) + 1
+        start_epoch = load_checkpoint(model, optimizer, resume_checkpoint, device) + 1
 
-    # TensorBoard
-    writer = SummaryWriter(log_dir="runs/pneumoscope_experiment")
+    writer = SummaryWriter(log_dir=task.log_dir)
 
-    # Training Loop
-    for epoch in range(start_epoch, EPOCHS + 1):
+    for epoch in range(start_epoch, train_cfg.epochs + 1):
         start_time = time.time()
         model.train()
         running_loss = 0.0
         running_dice = 0.0
-        loop = tqdm(train_loader, desc=f"Epoch {epoch}/{EPOCHS}")
 
+        loop = tqdm(train_loader, desc=f"Epoch {epoch}/{train_cfg.epochs}")
         for batch_idx, (images, masks) in enumerate(loop):
-            images = images.to(DEVICE, non_blocking=True)
-            masks = masks.to(DEVICE, non_blocking=True)
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
 
-            optimizer.zero_grad()
-            with autocast(enabled=torch.cuda.is_available()):
+            optimizer.zero_grad(set_to_none=True)
+            with autocast(device.type, enabled=device.type == "cuda"):
                 outputs = model(images)
                 loss = criterion(outputs, masks)
 
             scaler.scale(loss).backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), max_norm=1.0)  # Gradient clipping
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
 
-            running_loss += float(loss)
             batch_dice = dice_coeff(outputs, masks).item()
+            running_loss += loss.detach().item()
             running_dice += batch_dice
-
             loop.set_postfix(loss=float(loss), dice=batch_dice)
 
             if batch_idx % 10 == 0:
@@ -200,59 +125,64 @@ def train(resume_checkpoint=None):
 
         avg_loss = running_loss / len(train_loader)
         avg_dice = running_dice / len(train_loader)
-        print(
-            f"Epoch {epoch} finished with avg loss: {avg_loss:.4f}, avg dice: {avg_dice:.4f}")
+        print(f"Epoch {epoch} — train loss: {avg_loss:.4f}, dice: {avg_dice:.4f}")
         writer.add_scalar("Loss/train_epoch", avg_loss, epoch)
         writer.add_scalar("Dice/train_epoch", avg_dice, epoch)
 
-        save_checkpoint(model, optimizer, epoch)
+        save_checkpoint(model, optimizer, epoch, task.checkpoint_dir)
+        print(f"Epoch {epoch} duration: {(time.time() - start_time) / 60:.2f} min")
 
-        epoch_duration = (time.time() - start_time) / 60
-        print(f"Epoch {epoch} duration: {epoch_duration:.2f} minutes")
-
-        # === Validation ===
         model.eval()
         val_loss = 0.0
         val_dice = 0.0
-
         with torch.no_grad():
             for images, masks in val_loader:
-                images = images.to(DEVICE, non_blocking=True)
-                masks = masks.to(DEVICE, non_blocking=True)
-
+                images = images.to(device, non_blocking=True)
+                masks = masks.to(device, non_blocking=True)
                 outputs = model(images)
-                loss = criterion(outputs, masks)
-                val_loss += float(loss)
+                val_loss += float(criterion(outputs, masks))
                 val_dice += dice_coeff(outputs, masks).item()
 
         avg_val_loss = val_loss / len(val_loader)
         avg_val_dice = val_dice / len(val_loader)
-
-        print(
-            f"[Validation] Epoch {epoch} - Loss: {avg_val_loss:.4f}, Dice: {avg_val_dice:.4f}")
+        print(f"Epoch {epoch} — val loss: {avg_val_loss:.4f}, dice: {avg_val_dice:.4f}")
         writer.add_scalar("Loss/val_epoch", avg_val_loss, epoch)
         writer.add_scalar("Dice/val_epoch", avg_val_dice, epoch)
 
-        # Early stopping logic
         if avg_val_dice > best_val_dice:
             best_val_dice = avg_val_dice
             epochs_without_improvement = 0
-            torch.save(model.state_dict(), os.path.join(
-                CHECKPOINT_DIR, "best_model.pth"))
-            print(f"New best model saved with Dice: {best_val_dice:.4f}")
+            torch.save(model.state_dict(), best_model_path(task.checkpoint_dir))
+            print(f"New best model saved (val Dice: {best_val_dice:.4f})")
         else:
             epochs_without_improvement += 1
-            print(
-                f"No improvement in validation Dice for {epochs_without_improvement} epoch(s)")
+            print(f"No val Dice improvement for {epochs_without_improvement} epoch(s)")
 
-        if epochs_without_improvement >= patience:
-            print(
-                f"Early stopping at epoch {epoch} due to no improvement in Dice.")
+        if epochs_without_improvement >= train_cfg.patience:
+            print(f"Early stopping at epoch {epoch}")
             break
 
     writer.close()
+    print(f"Training complete. Best val Dice: {best_val_dice:.4f}")
 
 
-# ==== Run Entry Point ====
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train segmentation model")
+    parser.add_argument("--task", default="pneumothorax", choices=["pneumothorax"])
+    parser.add_argument("--epochs", type=int, default=DEFAULT_TRAIN.epochs)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_TRAIN.batch_size)
+    parser.add_argument("--lr", type=float, default=DEFAULT_TRAIN.learning_rate)
+    parser.add_argument("--resume", default=None, help="Checkpoint path or 'best'")
+    args = parser.parse_args()
+
+    task = PNEUMOTHORAX
+    train_cfg = TrainConfig(
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+    )
+    train(task, train_cfg, resume_checkpoint=args.resume)
+
+
 if __name__ == "__main__":
-    train(resume_checkpoint=None)
+    main()

@@ -1,99 +1,78 @@
-## 🫁 PneumoScope: AI-Based Lung Segmentation from Chest X-rays
+## PneumoScope — Pneumothorax Segmentation (Task #1)
 
-**PneumoScope** is a deep learning-powered medical imaging project that segments lung regions from chest X-rays using a U-Net convolutional neural network (CNN). Built with **PyTorch**, this project supports clinical diagnosis by providing fast, accurate lung region isolation, useful for detecting conditions such as pneumonia or pneumothorax.
+AI segmentation of **pneumothorax** regions in chest X-rays using U-Net (PyTorch).
 
----
-
-## 🧠 Project Overview
-
-* **Goal**: Semantic segmentation of lungs in chest X-rays.
-* **Architecture**: U-Net with skip connections.
-* **Framework**: PyTorch.
-* **Dataset**: 12,000+ real-world chest X-ray images and masks.
-* **Image Resolution**: Input - 256x256 RGB; Output - 256x256 binary mask.
+This is the first task in a broader vision: multi-organ, multi-disease segmentation across scan types. The pipeline is built to be reusable — future tasks swap config + dataset, not the whole codebase.
 
 ---
 
-## 🚀 Key Features
+## Quick start
 
-* 🧾 **Custom Dataset Loader**: Dynamically loads image-mask pairs for training.
-* 🔁 **U-Net Model**: Encoder-decoder CNN with skip connections for precise segmentation.
-* 💾 **Checkpointing**: Saves model state and optimizer to resume interrupted training.
-* 📊 **Training Visualization**: Live training metrics using TensorBoard.
-* 📈 **Loss Tracking**: BCE + Dice loss function with plotted loss curves.
-
----
-
-## 🖥️ How to Run
-
-### 🧩 Installation
+**Full walkthrough:** [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 
 ```bash
-# Clone this repository
-git clone https://github.com/yourusername/PneumoScope.git
-cd PneumoScope
+pip install -r requirements-core.txt
 
-# Install Python dependencies
-pip install -r requirements.txt
+# Smoke test (no Kaggle download)
+python scripts/create_toy_dataset.py --count 60
+python -m model.prepare_dataset
+python -m model.create_splits
+python -m model.train --epochs 3
+python -m model.evaluate --split test
 ```
-
-### 🚦 Start Training
-
-```bash
-python model/train.py
-```
-
-### 📉 Monitor Training Progress
-
-```bash
-tensorboard --logdir=runs
-```
-
-Then navigate to `http://localhost:6006/` in your browser.
 
 ---
 
-## 🗂 Dataset Info
+## Pipeline
 
-* **Source**: Kaggle Pneumothorax Chest X-ray Dataset
-* **Format**: PNG/JPG images + RLE encoded masks
-* **Preprocessing**:
+| Step | Command |
+|------|---------|
+| Preprocess | `python -m model.prepare_dataset` |
+| Split data | `python -m model.create_splits` |
+| Train | `python -m model.train` |
+| Evaluate | `python -m model.evaluate --split test` |
+| Inference | `python -m model.inference path/to/xray.png` |
+| Monitor | `tensorboard --logdir runs/pneumothorax` |
 
-  * Resized to 256x256
-  * Masks converted to binary (lung = 1, background = 0)
+Default batch size is **8** (safe for RTX 3050 4GB). Use `--batch-size 4` if you hit OOM.
 
 ---
 
-## 📦 Project Structure
+## Project structure
 
 ```
 PneumoScope/
-├── data/                # Contains images/ and masks/
 ├── model/
-│   ├── dataset.py       # Custom PyTorch Dataset class
-│   ├── unet_model.py    # U-Net architecture
-│   ├── train.py         # Training script with TensorBoard support
-│   └── test_dataset.py  # Dataset loader testing script
-├── runs/                # TensorBoard logs
-├── checkpoints/         # Saved model checkpoints
-├── requirements.txt     # Python dependencies
-└── README.md            # You're here!
+│   ├── config.py          # Task + train settings (swap for new tasks)
+│   ├── dataset.py         # Reusable segmentation dataset
+│   ├── create_splits.py   # Stratified train/val/test
+│   ├── prepare_dataset.py # Raw images → .pt tensors
+│   ├── train.py
+│   ├── evaluate.py        # Dice + IoU on held-out split
+│   ├── inference.py       # Single-image prediction + overlay
+│   └── unet_model.py
+├── scripts/
+│   ├── preprocess.py
+│   └── create_toy_dataset.py
+├── docs/GETTING_STARTED.md
+└── data/                  # gitignored — images, masks, splits
 ```
 
 ---
 
-## 🛠️ Tech Stack & Tools
+## Metrics
 
-* **Languages**: Python
-* **Libraries**: PyTorch, OpenCV, NumPy, Matplotlib, TQDM
-* **Visualization**: TensorBoard
-* **Version Control**: Git
+- **Dice** and **IoU** on a held-out **test** split (not used during training)
+- Training minimizes **BCE + Dice loss**; early stopping tracks **validation Dice**
 
-### 🔮 Planned Full Stack Deployment
+---
 
-| Tool       | Purpose                         |
-| ---------- | ------------------------------- |
-| Docker     | Containerize training/inference |
-| Kubernetes | Scale model across clusters     |
-| Jenkins    | Automate CI/CD pipeline         |
-| AWS S3/EC2 | Host model + serve predictions  |
+## Dataset
+
+Kaggle [SIIM-ACR Pneumothorax](https://www.kaggle.com/c/siim-acr-pneumothorax-segmentation/data) — PNG/JPG images with binary masks, resized to 256×256.
+
+---
+
+## Tech stack
+
+Python · PyTorch · OpenCV · TensorBoard · scikit-learn

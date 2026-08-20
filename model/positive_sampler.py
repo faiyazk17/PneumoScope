@@ -4,16 +4,21 @@ import random
 
 
 class PositiveOversampleSampler(Sampler):
-    def __init__(self, labels, num_samples):
+    def __init__(self, labels, num_samples, positive_ratio=0.5):
         self.labels = labels
         self.num_samples = num_samples
+        self.positive_ratio = positive_ratio
 
         self.pos_indices = [i for i, label in enumerate(labels) if label == 1]
         self.neg_indices = [i for i, label in enumerate(labels) if label == 0]
 
+        if not self.pos_indices or not self.neg_indices:
+            raise ValueError(
+                "Need both positive and negative samples for oversampling."
+            )
+
     def __iter__(self):
-        sampled_indices = []
-        num_pos = int(self.num_samples * 0.5)  # 50% positives
+        num_pos = int(self.num_samples * self.positive_ratio)
         num_neg = self.num_samples - num_pos
 
         pos_sampled = random.choices(self.pos_indices, k=num_pos)

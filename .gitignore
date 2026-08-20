@@ -2,4 +2,5 @@ venv/
 data/
 runs/
 checkpoints/
+outputs/
 __pycache__/
